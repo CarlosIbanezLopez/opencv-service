@@ -7,6 +7,7 @@ import numpy as np
 import logging
 import os
 import re
+import time
 import unicodedata
 from PIL import Image, ImageOps
 
@@ -55,7 +56,7 @@ _paddle_reader = None
 _easyocr_reader = None
 
 DETECT_LONG_SIDE = 1400
-OCR_TARGET_WIDTH = 1500
+OCR_TARGET_WIDTH = int(os.getenv("OCR_TARGET_WIDTH", "1500"))
 OCR_MAX_WIDTH = int(os.getenv("OCR_MAX_WIDTH", "1600"))
 MIN_TEXT_CONF = 0.15
 MRZ_ALLOWLIST = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<"
@@ -151,7 +152,9 @@ def resize_long_side(img: np.ndarray, long_side: int = DETECT_LONG_SIDE) -> tupl
     return resized, scale
 
 
-def resize_to_width(img: np.ndarray, target_width: int = OCR_TARGET_WIDTH, max_width: int = OCR_MAX_WIDTH) -> np.ndarray:
+def resize_to_width(img: np.ndarray, target_width: int | None = None, max_width: int | None = None) -> np.ndarray:
+    target_width = OCR_TARGET_WIDTH if target_width is None else target_width
+    max_width = OCR_MAX_WIDTH if max_width is None else max_width
     h, w = img.shape[:2]
     if w <= 0:
         return img.copy()
@@ -778,6 +781,16 @@ def fix_mrz_line(line: str) -> str:
     return line
 
 
+def is_valid_mrz_document_line(line: str) -> bool:
+    line = fix_mrz_line(line)
+    return (
+        "I<BOL" in line
+        and len(line) >= 20
+        and line.count("<") >= 4
+        and extract_mrz_document_number(line) is not None
+    )
+
+
 def group_mrz_fragments(results) -> list[dict]:
     fragments = []
     for bbox, text, conf in results:
@@ -878,10 +891,15 @@ def select_mrz_lines(candidates: list[dict]) -> list[dict]:
 def build_mrz_info(candidates: list[dict]) -> dict:
     selected = select_mrz_lines(candidates)
     lines = [line["text"] for line in selected]
-    doc_numbers = [extract_mrz_document_number(line) for line in lines]
+    doc_numbers = [
+        extract_mrz_document_number(line)
+        for line in lines
+        if is_valid_mrz_document_line(line)
+    ]
     doc_number = next((num for num in doc_numbers if num), None)
-    has_line_shape = any(("I<BOL" in line or line.count("<") >= 4) and len(line) >= 15 for line in lines)
-    mrz_found = bool(doc_number or has_line_shape)
+    has_document_line = any(is_valid_mrz_document_line(line) for line in lines)
+    has_line_shape = any(line.count("<") >= 4 and len(line) >= 15 for line in lines)
+    mrz_found = bool(has_document_line and has_line_shape)
     mrz_conf = max([float(line.get("conf", 0.0)) for line in selected], default=0.0)
     mrz_text = "\n".join(lines) if lines else None
 
@@ -938,12 +956,18 @@ def detect_mrz(doc_bgr: np.ndarray):
             "mrz_document_number": None,
         }
 
+    exhaustive_mrz = os.getenv("OCR_EXHAUSTIVE_MRZ", "0") == "1"
+    start_ratios = (0.55, 0.45) if exhaustive_mrz else (0.55,)
+
     candidates: list[dict] = []
-    for start_ratio in (0.55, 0.45):
+    for start_ratio in start_ratios:
         y0 = int(h * start_ratio)
         roi = doc_bgr[y0:h, 0:w]
+        variants = make_mrz_variants(roi)
+        if not exhaustive_mrz:
+            variants = variants[:1]
 
-        for variant_name, image in make_mrz_variants(roi):
+        for variant_name, image in variants:
             results = safe_readtext(
                 image,
                 allowlist=MRZ_ALLOWLIST,
@@ -1104,6 +1128,18 @@ def add_evidence(evidence: list[str], name: str, present: bool) -> int:
     return 0
 
 
+def should_run_mrz_fallback(classification: dict) -> bool:
+    if classification.get("side") == "front":
+        return False
+    if classification.get("side") == "back" and classification.get("version") == "TypeA":
+        return False
+    if classification.get("side") == "back" and classification.get("version") == "TypeB":
+        return False
+
+    scores = classification.get("scores") or {}
+    return int(scores.get("TypeB_back") or 0) >= 2
+
+
 def detect_qr_code(img_bgr: np.ndarray) -> bool:
     try:
         detector = cv2.QRCodeDetector()
@@ -1120,13 +1156,23 @@ def classify_ci_image(items: list[dict], mrz_info: dict, qr_found: bool) -> dict
     text = validation_text(items, mrz_info)
     evidence: list[str] = []
 
+    new_back_lugar = has_any(text, ("LUGAR DE NACIMIENTO", "LUGAR NACIMIENTO"))
+    new_back_domicilio = "DOMICILIO" in text
+    new_back_ocupacion = has_any(text, ("OCUPACION", "OCUPACI", "PROFESION"))
+    new_back_estado_civil = "ESTADO CIVIL" in text
+    new_back_pulgar = has_any(text, ("PULGAR", "PULGAR DER"))
+    new_back_mrz_fragment = has_any(text, ("I<BOL", "IBOL", "<<<<"))
+
     typeb_back = 0
     typeb_back += 3 if mrz_info.get("mrz_found") else 0
     typeb_back += 2 if mrz_info.get("mrz_document_number") else 0
-    typeb_back += add_evidence(evidence, "lugar_nacimiento", has_any(text, ("LUGAR DE NACIMIENTO", "NACIMIENTO")))
-    typeb_back += add_evidence(evidence, "domicilio", "DOMICILIO" in text)
-    typeb_back += add_evidence(evidence, "ocupacion", has_any(text, ("OCUPACION", "OCUPACI", "PROFESION")))
-    typeb_back += add_evidence(evidence, "estado_civil", "ESTADO CIVIL" in text)
+    typeb_back += add_evidence(evidence, "lugar_nacimiento", new_back_lugar)
+    typeb_back += add_evidence(evidence, "domicilio", new_back_domicilio)
+    typeb_back += add_evidence(evidence, "ocupacion", new_back_ocupacion)
+    typeb_back += add_evidence(evidence, "estado_civil", new_back_estado_civil)
+    typeb_back += add_evidence(evidence, "pulgar", new_back_pulgar)
+    typeb_back += add_evidence(evidence, "mrz_fragment", new_back_mrz_fragment)
+    typeb_back += add_evidence(evidence, "back_qr", bool(qr_found and (new_back_lugar or new_back_domicilio)))
     typeb_back += add_evidence(evidence, "mrz", bool(mrz_info.get("mrz_found")))
 
     typeb_front = 0
@@ -1139,7 +1185,7 @@ def classify_ci_image(items: list[dict], mrz_info: dict, qr_found: bool) -> dict
     typeb_front += add_evidence(evidence, "apellidos", "APELLIDOS" in text)
     typeb_front += add_evidence(evidence, "fecha_nacimiento", "NACIMIENTO" in text)
     typeb_front += add_evidence(evidence, "fecha_emision", has_any(text, ("EMISION", "EMISI", "FECFIA DE EMISION")))
-    typeb_front += add_evidence(evidence, "fecha_expiracion", has_any(text, ("EXPIRACION", "EXPIRA")))
+    typeb_front += add_evidence(evidence, "fecha_expiracion", has_any(text, ("FECHA DE EXPIRACION", "FECFIA DE EXPIRACION", "EXPIRACION")))
     typeb_front += add_evidence(evidence, "firma_titular", has_any(text, ("FIRMA DEL TITULAR", "TITULAR")))
 
     typea_front = 0
@@ -1153,12 +1199,13 @@ def classify_ci_image(items: list[dict], mrz_info: dict, qr_found: bool) -> dict
     if qr_found:
         evidence.append("qr")
 
+    old_back_core = has_any(text, ("CERTIFICA", "CERTIF", "PERTENECE", "NACIDO EL", "NACIDO", "NACID", "DOCUMENTOS REGISTRADOS", "REGISTRADOS"))
     typea_back = 0
     typea_back += add_evidence(evidence, "certifica", has_any(text, ("CERTIFICA", "CERTIF", "PERTENECE")))
-    typea_back += add_evidence(evidence, "old_nacido", has_any(text, ("NACIDO", "NACID")))
-    typea_back += add_evidence(evidence, "old_estado_civil", "ESTADO CIVIL" in text)
-    typea_back += add_evidence(evidence, "old_ocupacion", has_any(text, ("PROFESION", "OCUPACION", "OCUPACI")))
-    typea_back += add_evidence(evidence, "old_domicilio", "DOMICILIO" in text)
+    typea_back += add_evidence(evidence, "old_nacido", has_any(text, ("NACIDO EL", "NACIDO", "NACID")))
+    typea_back += add_evidence(evidence, "old_estado_civil", old_back_core and "ESTADO CIVIL" in text)
+    typea_back += add_evidence(evidence, "old_ocupacion", old_back_core and has_any(text, ("PROFESION", "OCUPACION", "OCUPACI")))
+    typea_back += add_evidence(evidence, "old_domicilio", old_back_core and "DOMICILIO" in text)
     typea_back += add_evidence(evidence, "documentos_registrados", has_any(text, ("DOCUMENTOS REGISTRADOS", "REGISTRADOS")))
 
     scores = {
@@ -1168,7 +1215,7 @@ def classify_ci_image(items: list[dict], mrz_info: dict, qr_found: bool) -> dict
         "TypeA_back": typea_back,
     }
     thresholds = {
-        "TypeB_back": 5,
+        "TypeB_back": 4,
         "TypeB_front": 5,
         "TypeA_front": 4,
         "TypeA_back": 3,
@@ -1278,6 +1325,13 @@ def health():
     return {"ok": True}
 
 
+@app.on_event("startup")
+def warmup_ocr_engine():
+    if os.getenv("OCR_PRELOAD", "1") == "0":
+        return
+    get_paddle_reader()
+
+
 @app.post("/preprocess-image")
 async def preprocess_image(
     file: UploadFile = File(...),
@@ -1380,13 +1434,24 @@ async def preprocess_ocr(
     - Clasificación TypeA/TypeB
     - OCR items (texto, conf, bbox) del carnet ya rectificado
     """
+    started_at = time.perf_counter()
+    timings_ms: dict[str, int] = {}
+
+    def mark_timing(name: str, step_started_at: float) -> float:
+        timings_ms[name] = int((time.perf_counter() - step_started_at) * 1000)
+        return time.perf_counter()
+
+    step_started_at = time.perf_counter()
     data = await file.read()
+    step_started_at = mark_timing("read_upload", step_started_at)
     img = decode_upload_image(data)
+    step_started_at = mark_timing("decode_image", step_started_at)
 
     if img is None:
         return JSONResponse({"ok": False, "message": "No se pudo leer la imagen"}, status_code=400)
 
     processed, meta = preprocess_document(img)
+    step_started_at = mark_timing("preprocess", step_started_at)
 
     blur_score = float(meta["blur_score"])
     blurry = blur_score < float(blur_threshold)
@@ -1396,11 +1461,15 @@ async def preprocess_ocr(
     items = []
     if should_attempt_ocr(meta):
         items = run_ocr_items(processed)
+    step_started_at = mark_timing("ocr", step_started_at)
 
     if detect_type:
         mrz_info = detect_mrz_from_items(items)
         if not mrz_info["mrz_found"] and should_attempt_ocr(meta):
-            mrz_info = detect_mrz(processed)
+            provisional = classify_ci_image(items, mrz_info, detect_qr_code(processed))
+            if should_run_mrz_fallback(provisional):
+                mrz_info = detect_mrz(processed)
+    step_started_at = mark_timing("mrz", step_started_at)
 
     ci_type = detect_ci_type(detect_type, meta, mrz_info)
 
@@ -1416,6 +1485,8 @@ async def preprocess_ocr(
         mrz_info=mrz_info,
         items=items,
     )
+    timings_ms["total"] = int((time.perf_counter() - started_at) * 1000)
+    out["timings_ms"] = timings_ms
 
     if return_processed_image_base64:
         ok, buf = cv2.imencode(".png", processed)
