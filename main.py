@@ -2,21 +2,125 @@ from fastapi import FastAPI, UploadFile, File, Query
 from fastapi.responses import Response, JSONResponse
 from io import BytesIO
 import cv2
+import importlib.metadata as importlib_metadata
 import numpy as np
-import easyocr
+import logging
+import os
 import re
 import unicodedata
 from PIL import Image, ImageOps
 
+
+_original_distribution_version = importlib_metadata.version
+
+
+def patched_distribution_version(distribution_name: str):
+    """
+    PaddleX checks for the opencv-contrib-python package name, but this service
+    runs correctly with opencv-python-headless because it only needs cv2.
+    """
+    if distribution_name == "opencv-contrib-python":
+        try:
+            return _original_distribution_version(distribution_name)
+        except importlib_metadata.PackageNotFoundError:
+            for alternative in (
+                "opencv-python-headless",
+                "opencv-python",
+                "opencv-contrib-python-headless",
+            ):
+                try:
+                    return _original_distribution_version(alternative)
+                except importlib_metadata.PackageNotFoundError:
+                    continue
+
+    return _original_distribution_version(distribution_name)
+
+
+importlib_metadata.version = patched_distribution_version
+
+try:
+    from paddleocr import PaddleOCR
+except Exception:
+    PaddleOCR = None
+
+try:
+    import easyocr
+except Exception:
+    easyocr = None
+
 app = FastAPI(title="OpenCV Preprocess Service")
 
-reader = easyocr.Reader(["es"], gpu=False)
+logger = logging.getLogger("opencv-service")
+_paddle_reader = None
+_easyocr_reader = None
 
 DETECT_LONG_SIDE = 1400
 OCR_TARGET_WIDTH = 1500
-OCR_MAX_WIDTH = 1900
+OCR_MAX_WIDTH = int(os.getenv("OCR_MAX_WIDTH", "1600"))
 MIN_TEXT_CONF = 0.15
 MRZ_ALLOWLIST = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<"
+OCR_ENGINE = os.getenv("OCR_ENGINE", "paddle").lower()
+PADDLE_DEVICE = os.getenv("PADDLE_DEVICE", "cpu")
+
+
+def get_paddle_reader():
+    global _paddle_reader
+
+    if OCR_ENGINE == "easyocr" or PaddleOCR is None:
+        return None
+    if _paddle_reader is not None:
+        return _paddle_reader
+
+    base_kwargs = {
+        "use_doc_orientation_classify": False,
+        "use_doc_unwarping": False,
+        "use_textline_orientation": False,
+        "device": PADDLE_DEVICE,
+        "enable_mkldnn": os.getenv("PADDLE_ENABLE_MKLDNN", "0") == "1",
+        "cpu_threads": int(os.getenv("PADDLE_CPU_THREADS", "4")),
+    }
+
+    model_kwargs = {}
+    if os.getenv("PADDLE_USE_MOBILE_MODELS", "1") != "0":
+        model_kwargs = {
+            "text_detection_model_name": os.getenv("PADDLE_DET_MODEL", "PP-OCRv5_mobile_det"),
+            "text_recognition_model_name": os.getenv("PADDLE_REC_MODEL", "latin_PP-OCRv5_mobile_rec"),
+            "text_recognition_batch_size": int(os.getenv("PADDLE_REC_BATCH_SIZE", "6")),
+        }
+
+    attempts = [
+        {**base_kwargs, **model_kwargs},
+        base_kwargs,
+        {
+            "use_angle_cls": False,
+            "lang": os.getenv("PADDLE_LANG", "es"),
+            "show_log": False,
+            "use_gpu": PADDLE_DEVICE.startswith("gpu"),
+        },
+    ]
+
+    for kwargs in attempts:
+        try:
+            _paddle_reader = PaddleOCR(**kwargs)
+            logger.info("PaddleOCR initialized", extra={"kwargs": kwargs})
+            return _paddle_reader
+        except TypeError:
+            continue
+        except Exception as exc:
+            logger.warning("PaddleOCR init failed: %s", exc)
+            continue
+
+    return None
+
+
+def get_easyocr_reader():
+    global _easyocr_reader
+
+    if easyocr is None:
+        return None
+    if _easyocr_reader is None:
+        _easyocr_reader = easyocr.Reader(["es"], gpu=PADDLE_DEVICE.startswith("gpu"))
+    return _easyocr_reader
 
 
 def decode_upload_image(data: bytes) -> np.ndarray | None:
@@ -341,16 +445,123 @@ def rect_iou(a: tuple[float, float, float, float], b: tuple[float, float, float,
     return inter / denom if denom > 0 else 0.0
 
 
-def safe_readtext(
+def obj_get(obj, key: str, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    if hasattr(obj, key):
+        return getattr(obj, key)
+    try:
+        return obj[key]
+    except Exception:
+        return default
+
+
+def rect_to_poly(box) -> list[list[int]]:
+    values = np.asarray(box).astype(float).reshape(-1).tolist()
+    if len(values) >= 4:
+        x1, y1, x2, y2 = values[:4]
+        return [[int(x1), int(y1)], [int(x2), int(y1)], [int(x2), int(y2)], [int(x1), int(y2)]]
+    return [[0, 0], [0, 0], [0, 0], [0, 0]]
+
+
+def normalize_paddle_input(image: np.ndarray) -> np.ndarray:
+    if image.ndim == 2:
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    if image.ndim == 3 and image.shape[2] == 4:
+        return cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    return image
+
+
+def parse_paddle_page(page) -> list[tuple[list, str, float]]:
+    items = []
+
+    texts = obj_get(page, "rec_texts")
+    scores = obj_get(page, "rec_scores")
+    polys = obj_get(page, "rec_polys")
+    boxes = obj_get(page, "rec_boxes")
+
+    if texts is not None and scores is not None:
+        for index, text in enumerate(list(texts)):
+            conf = float(list(scores)[index]) if index < len(scores) else 0.0
+            if polys is not None and index < len(polys):
+                bbox = polys[index]
+                if hasattr(bbox, "tolist"):
+                    bbox = bbox.tolist()
+            elif boxes is not None and index < len(boxes):
+                bbox = rect_to_poly(boxes[index])
+            else:
+                bbox = [[0, 0], [0, 0], [0, 0], [0, 0]]
+            items.append((bbox, str(text), conf))
+        return items
+
+    if isinstance(page, dict):
+        res = page.get("res")
+        if res is not None:
+            return parse_paddle_page(res)
+
+    return items
+
+
+def parse_old_paddle_result(result) -> list[tuple[list, str, float]]:
+    items = []
+    if not isinstance(result, list):
+        return items
+
+    pages = result
+    if pages and isinstance(pages[0], list) and pages[0] and isinstance(pages[0][0], (int, float)):
+        pages = [result]
+
+    for page in pages:
+        if not isinstance(page, list):
+            continue
+        for row in page:
+            try:
+                bbox = row[0]
+                text, conf = row[1]
+                items.append((bbox, str(text), float(conf or 0.0)))
+            except Exception:
+                continue
+    return items
+
+
+def paddle_readtext(image: np.ndarray) -> list[tuple[list, str, float]]:
+    paddle_reader = get_paddle_reader()
+    if paddle_reader is None:
+        return []
+
+    image = normalize_paddle_input(image)
+
+    try:
+        if hasattr(paddle_reader, "predict"):
+            result = paddle_reader.predict(image)
+            items = []
+            for page in result:
+                items.extend(parse_paddle_page(page))
+            if items:
+                return items
+        if hasattr(paddle_reader, "ocr"):
+            result = paddle_reader.ocr(image, cls=False)
+            return parse_old_paddle_result(result)
+    except Exception as exc:
+        logger.warning("PaddleOCR read failed: %s", exc)
+
+    return []
+
+
+def easyocr_readtext(
     image: np.ndarray,
     *,
-    allowlist: str | None = None,
-    rotation: bool = False,
-    decoder: str = "greedy",
-    mag_ratio: float = 1.25,
-    text_threshold: float = 0.45,
-    low_text: float = 0.25,
+    allowlist: str | None,
+    rotation: bool,
+    decoder: str,
+    mag_ratio: float,
+    text_threshold: float,
+    low_text: float,
 ):
+    reader = get_easyocr_reader()
+    if reader is None:
+        return []
+
     kwargs = {
         "detail": 1,
         "paragraph": False,
@@ -376,8 +587,37 @@ def safe_readtext(
 
     try:
         return reader.readtext(image, **kwargs)
-    except Exception:
+    except Exception as exc:
+        logger.warning("EasyOCR read failed: %s", exc)
         return []
+
+
+def safe_readtext(
+    image: np.ndarray,
+    *,
+    allowlist: str | None = None,
+    rotation: bool = False,
+    decoder: str = "greedy",
+    mag_ratio: float = 1.25,
+    text_threshold: float = 0.45,
+    low_text: float = 0.25,
+):
+    results = []
+    if OCR_ENGINE != "easyocr":
+        results = paddle_readtext(image)
+
+    if results or OCR_ENGINE == "paddle_only":
+        return results
+
+    return easyocr_readtext(
+        image,
+        allowlist=allowlist,
+        rotation=rotation,
+        decoder=decoder,
+        mag_ratio=mag_ratio,
+        text_threshold=text_threshold,
+        low_text=low_text,
+    )
 
 
 def dedupe_ocr_items(raw_items: list[dict]) -> list[dict]:
@@ -655,6 +895,32 @@ def build_mrz_info(candidates: list[dict]) -> dict:
     }
 
 
+def detect_mrz_from_items(items: list[dict]) -> dict:
+    candidates: list[dict] = []
+
+    for item in items:
+        text = fix_mrz_line(item.get("text", ""))
+        if len(text) < 8:
+            continue
+        if "<" not in text and "I<BOL" not in text:
+            continue
+
+        conf = float(item.get("conf", 0.0) or 0.0)
+        score = conf + min(len(text), 44) / 120.0 + min(text.count("<"), 16) / 80.0
+        if "I<BOL" in text:
+            score += 0.45
+
+        candidates.append({
+            "text": text,
+            "conf": conf,
+            "score": score,
+            "bbox": item.get("bbox", []),
+            "source": item.get("source", "ocr_items"),
+        })
+
+    return build_mrz_info(candidates)
+
+
 def detect_mrz(doc_bgr: np.ndarray):
     """
     Detects and reconstructs MRZ lines from the lower part of the back side.
@@ -791,6 +1057,12 @@ def quality_score(meta: dict, blurry: bool, items: list[dict]) -> float:
     return float(max(0.0, min(1.0, 0.40 * blur_component + 0.40 * conf_component + 0.20 * text_component - penalty)))
 
 
+def should_attempt_ocr(meta: dict) -> bool:
+    if meta.get("doc_detected"):
+        return True
+    return float(meta.get("blur_score") or 0.0) >= 15.0
+
+
 def detect_ci_type(detect_type: bool, meta: dict, mrz_info: dict) -> str:
     if not detect_type:
         return "UNKNOWN"
@@ -895,17 +1167,31 @@ def classify_ci_image(items: list[dict], mrz_info: dict, qr_found: bool) -> dict
         "TypeA_front": typea_front,
         "TypeA_back": typea_back,
     }
-    best_kind, best_score = max(scores.items(), key=lambda pair: pair[1])
+    thresholds = {
+        "TypeB_back": 5,
+        "TypeB_front": 5,
+        "TypeA_front": 4,
+        "TypeA_back": 3,
+    }
+    eligible = [
+        (kind, score)
+        for kind, score in scores.items()
+        if score >= thresholds[kind]
+    ]
+    best_kind, best_score = max(
+        eligible if eligible else scores.items(),
+        key=lambda pair: pair[1],
+    )
 
     side = "unknown"
     version = "UNKNOWN"
-    if best_kind == "TypeB_back" and best_score >= 5:
+    if best_kind == "TypeB_back" and best_score >= thresholds["TypeB_back"]:
         side, version = "back", "TypeB"
-    elif best_kind == "TypeB_front" and best_score >= 5:
+    elif best_kind == "TypeB_front" and best_score >= thresholds["TypeB_front"]:
         side, version = "front", "TypeB"
-    elif best_kind == "TypeA_front" and best_score >= 4:
+    elif best_kind == "TypeA_front" and best_score >= thresholds["TypeA_front"]:
         side, version = "front", "TypeA"
-    elif best_kind == "TypeA_back" and best_score >= 3:
+    elif best_kind == "TypeA_back" and best_score >= thresholds["TypeA_back"]:
         side, version = "back", "TypeA"
 
     return {
@@ -924,7 +1210,7 @@ def validate_ci_document(meta: dict, blurry: bool, items: list[dict], mrz_info: 
     warnings = quality_warnings(meta, blurry, items)
     reasons: list[str] = []
 
-    if not meta.get("doc_detected"):
+    if not meta.get("doc_detected") and not classification["is_identity_document"]:
         reasons.append("No se detecto el contorno del carnet.")
     if not classification["is_identity_document"]:
         reasons.append("La imagen no parece ser una cedula de identidad boliviana.")
@@ -953,6 +1239,7 @@ def build_ocr_payload(
     ocr_conf = average_confidence(items)
     qr_found = detect_qr_code(processed)
     validation = validate_ci_document(meta, blurry, items, mrz_info, qr_found)
+    resolved_ci_type = validation["version"] if validation["version"] != "UNKNOWN" else ci_type
 
     return {
         "ok": True,
@@ -961,7 +1248,7 @@ def build_ocr_payload(
         "blurry": bool(blurry),
         "blur_threshold": float(blur_threshold),
 
-        "ci_type": ci_type,
+        "ci_type": resolved_ci_type,
         "mrz_found": bool(mrz_info["mrz_found"]),
         "mrz_conf": float(mrz_info["mrz_conf"]),
         "mrz_sample": mrz_info["mrz_sample"],
@@ -1018,7 +1305,7 @@ async def preprocess_image(
 
     mrz_info = empty_mrz_info()
 
-    if detect_type and meta["doc_detected"]:
+    if detect_type and should_attempt_ocr(meta):
         mrz_info = detect_mrz(processed)
 
     ci_type = detect_ci_type(detect_type, meta, mrz_info)
@@ -1106,14 +1393,18 @@ async def preprocess_ocr(
 
     mrz_info = empty_mrz_info()
 
-    if detect_type and meta["doc_detected"]:
-        mrz_info = detect_mrz(processed)
+    items = []
+    if should_attempt_ocr(meta):
+        items = run_ocr_items(processed)
+
+    if detect_type:
+        mrz_info = detect_mrz_from_items(items)
+        if not mrz_info["mrz_found"] and should_attempt_ocr(meta):
+            mrz_info = detect_mrz(processed)
 
     ci_type = detect_ci_type(detect_type, meta, mrz_info)
 
-    items = []
-    if meta["doc_detected"]:
-        items = run_ocr_items(processed)
+    if items:
         items = append_mrz_items(items, mrz_info, processed.shape)
 
     out = build_ocr_payload(
